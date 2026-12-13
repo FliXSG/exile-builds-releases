@@ -1,0 +1,76 @@
+name: Publish 0.5.2 r4
+on:
+  push:
+    branches: [codex/publish-052-r4]
+    paths: [.github/workflows/publish-052.yml]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Receive the distribution archive from the private build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$RUNNER_TEMP/receiver.pem" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/receiver.pem" -pubout -out receiver.pub
+          gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/receiver-$GITHUB_RUN_ID.pub" -f branch="$GITHUB_REF_NAME" -f message="One-time recipient public key" -f content="$(base64 -w0 receiver.pub)" --silent
+          for i in {1..100}; do
+            if gh api "repos/$GITHUB_REPOSITORY/contents/delivery-$GITHUB_RUN_ID.json?ref=$GITHUB_REF_NAME" --jq .content 2>/dev/null | base64 -d > delivery.json && test -s delivery.json; then break; fi
+            sleep 7
+          done
+          node <<'NODE'
+          const fs=require('fs'),c=require('crypto'),a=require('assert/strict');
+          const {sealed,channel,archive,html}=require('./delivery.json');
+          a(c.verify(null,Buffer.from(channel.payload),"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAOb3CKhBqBNLqIyX3F0WVyKCNiRGOAj5mfU9tBUPSRY=\n-----END PUBLIC KEY-----\n",Buffer.from(channel.signature,'base64')));
+          const m=JSON.parse(channel.payload);
+          a(m.version==='0.5.2'&&m.revision===4&&m.compat===1);
+          const input=Buffer.from(sealed,'base64');
+          const key=c.privateDecrypt({key:fs.readFileSync(process.env.RUNNER_TEMP+'/receiver.pem'),oaepHash:'sha256'},input.subarray(0,384));
+          const decipher=c.createDecipheriv('aes-256-gcm',key,input.subarray(384,396));
+          decipher.setAuthTag(input.subarray(396,412));
+          const url=Buffer.concat([decipher.update(input.subarray(412)),decipher.final()]).toString();
+          a(url.startsWith('https://'));
+          fs.writeFileSync('channel.json',JSON.stringify(channel));
+          fs.writeFileSync('checksums',[['setup.exe',m.setup],['portable.exe',m.portable],['guides.json.gz',m.guides],['PoE2-Guides-1.0.zip',html]].map(([f,h])=>h+'  '+f).join('\n')+'\n');
+          (async()=>{
+            const res=await fetch(url);
+            a(res.ok);
+            const bytes=Buffer.from(await res.arrayBuffer());
+            a.equal(c.createHash('sha256').update(bytes).digest('hex'),archive);
+            fs.writeFileSync('release.zip',bytes);
+          })().catch(()=>{console.error('Could not verify the release archive');process.exitCode=1});
+          NODE
+          unzip -q release.zip setup.exe portable.exe guides.json.gz PoE2-Guides-1.0.zip
+          sha256sum -c checksums
+          unzip -tq PoE2-Guides-1.0.zip
+          test "$(unzip -Z1 PoE2-Guides-1.0.zip | grep -c '\.html$')" = 15
+          node <<'NODE'
+          const fs=require('fs'),assert=require('assert/strict');
+          const {catalog,plans}=JSON.parse(require('zlib').gunzipSync(fs.readFileSync('guides.json.gz')));
+          assert.equal(catalog.guides.length,14);
+          assert.equal(Object.keys(plans).length,14);
+          const rows=catalog.guides.flatMap(g=>g.stages.flatMap(t=>t.gems));
+          assert.equal(rows.length,434);
+          assert(rows.every(x=>x.supports.length||x.optionalSupports?.length));
+          assert.equal(catalog.guides.filter(g=>g.stages.some(t=>t.steps.some(x=>x.requiredSkill==='Barrage'))).length,2);
+          NODE
+      - name: Publish verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view --json tagName --jq .tagName)" = v0.5.1-r4
+          tag=v0.5.2-r4
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Exile Builds 0.5.2 · Каталог 4" --notes "На вкладке дерева выберите этап и нажмите «Установить этап в игру». Отдельный план показывает пассивные навыки выбранного этапа без ограничения по уровню. Полный план сохраняется. Для Лича на актах 3–4 выберите в игре «Essence Drain Lich · 31 ур.». Каталог остаётся на ревизии 4." setup.exe portable.exe guides.json.gz channel.json PoE2-Guides-1.0.zip
+          gh release view "$tag" --json assets --jq '.assets[] | [.digest,.name] | @tsv' | sed 's/^sha256://' | tr '\t' ' ' | sed 's/ /  /' > remote.sha
+          test "$(wc -l < remote.sha)" = 5
+          sha256sum -c remote.sha
+          gh release edit "$tag" --draft=false --latest
