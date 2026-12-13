@@ -1,0 +1,44 @@
+name: Publish v0.5.0-r3
+on:
+  push:
+    branches: [codex/publish-v050-r3]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the signed channel and publish only complete assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view --json tagName --jq .tagName)" = v0.5.0-r1
+          gh release download v0.5.0-r1 -p setup.exe -p portable.exe
+          cd r3
+          mv ../setup.exe ../portable.exe .
+          sha256sum -c checksums
+          unzip -tq PoE2-Guides-1.0.zip
+          test "$(unzip -Z1 PoE2-Guides-1.0.zip | grep -c '\.html$')" = 15
+          node <<'NODE'
+          const fs=require('fs'),crypto=require('crypto'),assert=require('assert/strict');
+          const {payload,signature}=require('./channel.json');
+          assert(crypto.verify(null,Buffer.from(payload),"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAOb3CKhBqBNLqIyX3F0WVyKCNiRGOAj5mfU9tBUPSRY=\n-----END PUBLIC KEY-----\n",Buffer.from(signature,'base64')));
+          const m=JSON.parse(payload);
+          assert.deepEqual(m,{"version":"0.5.0","revision":3,"compat":1,"guides":"cdfc00b7000463b3f292cd5fe011f52797b028b1c60aed49bbca975dc469deb3","setup":"eb916b3a828f26e4033e259bdffe707fa1b708567e07ec79a2cd96e6aa17241f","portable":"58df46c597849a457bf1324b2672d8c21a577af1b3289444f9fb86db2bffb851"});
+          const {catalog,plans}=JSON.parse(require('zlib').gunzipSync(fs.readFileSync('guides.json.gz')));
+          assert.equal(catalog.guides.length,14);
+          assert.equal(Object.keys(plans).length,14);
+          for(const g of catalog.guides) assert(JSON.parse(plans[g.id]).inventory_slots.length);
+          for(const id of ['s7f','c3h','m3g'])assert(catalog.guides.some(g=>g.stages.at(-1).steps.some(x=>x.id===id)));
+          NODE
+          tag=v0.5.0-r3
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Exile Builds 0.5.0 · Обновление гайдов 3" --notes "Обновлены Ice Shot, Essence Drain Lich и Permafrost Bolts. Добавлены сценарии урона по боссам и рекомендации для поздних карт. Уменьшен шрифт подсказок предметов во всех 14 игровых планах. Для версии 0.5.0 достаточно проверить обновления в приложении. Переустановка не нужна." setup.exe portable.exe guides.json.gz channel.json PoE2-Guides-1.0.zip
+          gh release view "$tag" --json assets --jq '.assets[] | [.digest,.name] | @tsv' | sed 's/^sha256://' | tr '\t' ' ' | sed 's/ /  /' > remote.sha
+          test "$(wc -l < remote.sha)" = 5
+          sha256sum -c remote.sha
+          gh release edit "$tag" --draft=false --latest
